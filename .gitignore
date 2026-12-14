@@ -10,3 +10,6 @@ Thumbs.db
 
 # Secrets — never commit your GitHub token
 .streamlit/secrets.toml
+
+# Uploaded files when running without GitHub sync
+files/

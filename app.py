@@ -7,7 +7,11 @@ Run with:
 
 import base64
 import json
+import mimetypes
+import re
+import time
 import uuid
+from urllib.parse import quote
 from datetime import date
 from pathlib import Path
 
@@ -329,6 +333,120 @@ def save_rough_work(text: str) -> None:
         pass  # read-only filesystem (some cloud hosts) — GitHub copy is primary
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Files (a small per-board Dropbox)
+# ──────────────────────────────────────────────────────────────────────────────
+#
+# Uploaded files are stored in the same GitHub repo + data branch as the
+# tasks, under files/<board>/, so they can be downloaded from any computer
+# that opens the app. Without GitHub secrets they go to a local files/ folder.
+#
+# Limits: one file can be at most FILE_MAX_MB. Every upload is a commit, and
+# deleting a file removes it from the branch but not from git history, so the
+# repo only ever grows — GitHub asks to keep repos under ~1-5 GB.
+
+FILE_MAX_MB = 25
+
+
+def _files_dir() -> str:
+    return f"files/{profile()}"
+
+
+def _local_files_dir() -> Path:
+    return ROOT / "files" / profile()
+
+
+def _safe_name(name: str) -> str:
+    """Keep the original name readable but strip anything that would break a path."""
+    name = Path(name.replace("\\", "/")).name.strip()
+    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
+    return name or "file"
+
+
+def _gh_path_url(conf: dict, path: str) -> str:
+    return f"{API}/repos/{conf['repo']}/contents/{quote(path)}"
+
+
+def list_files() -> list[dict]:
+    """[{name, path, size, sha}] for the current board, newest names first."""
+    conf = gh_conf()
+    if conf:
+        r = requests.get(_gh_path_url(conf, _files_dir()), headers=_gh_headers(conf),
+                         params={"ref": conf["branch"]}, timeout=15)
+        if r.status_code == 404:
+            return []
+        r.raise_for_status()
+        items = [
+            {"name": f["name"], "path": f["path"], "size": f["size"], "sha": f["sha"]}
+            for f in r.json() if f.get("type") == "file"
+        ]
+    else:
+        d = _local_files_dir()
+        items = [
+            {"name": f.name, "path": str(f), "size": f.stat().st_size, "sha": None}
+            for f in d.iterdir() if f.is_file()
+        ] if d.exists() else []
+    return sorted(items, key=lambda f: f["name"].lower())
+
+
+def _unique_name(name: str, taken: set[str]) -> str:
+    if name not in taken:
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    n = 2
+    while f"{stem} ({n}){suffix}" in taken:
+        n += 1
+    return f"{stem} ({n}){suffix}"
+
+
+def upload_file(name: str, data: bytes, taken: set[str]) -> str:
+    """Store one file for the current board; returns the name it was saved as."""
+    name = _unique_name(_safe_name(name), taken)
+    conf = gh_conf()
+    if conf:
+        _gh_ensure_branch(conf)
+        r = requests.put(
+            _gh_path_url(conf, f"{_files_dir()}/{name}"), headers=_gh_headers(conf),
+            json={
+                "message": f"Upload {name} ({profile()})",
+                "content": base64.b64encode(data).decode("ascii"),
+                "branch": conf["branch"],
+            },
+            timeout=180,
+        )
+        r.raise_for_status()
+    else:
+        d = _local_files_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(data)
+    return name
+
+
+def download_file(f: dict) -> bytes:
+    conf = gh_conf()
+    if conf:
+        h = dict(_gh_headers(conf), Accept="application/vnd.github.raw")
+        r = requests.get(_gh_path_url(conf, f["path"]), headers=h,
+                         params={"ref": conf["branch"]}, timeout=180)
+        r.raise_for_status()
+        return r.content
+    return Path(f["path"]).read_bytes()
+
+
+def delete_file(f: dict) -> None:
+    conf = gh_conf()
+    if conf:
+        r = requests.delete(
+            _gh_path_url(conf, f["path"]), headers=_gh_headers(conf),
+            json={"message": f"Delete {f['name']} ({profile()})",
+                  "sha": f["sha"], "branch": conf["branch"]},
+            timeout=30,
+        )
+        r.raise_for_status()
+    else:
+        Path(f["path"]).unlink(missing_ok=True)
+
+
 def get_tasks() -> list[dict]:
     key = _sk("tasks")
     if key not in st.session_state:
@@ -587,11 +705,14 @@ html, body, [class*="css"] {
 }
 .nz-col-count { color:var(--nz-text-2); font-weight:500; margin-left:.15rem; }
 
-/* Rough Work heading — plain centered text, no pill/highlight background */
+/* Rough Work heading — plain centered text, no pill/highlight background.
+   Same box as .nz-col-head (padding, font size, line height, margin) so the
+   notepad's top edge lines up exactly with the first task card. */
 .nz-roughwork-head {
-    text-align: center;
+    display: flex; align-items: center; justify-content: center; gap: .5rem;
+    padding: .35rem .8rem;
     font-weight: 600;
-    font-size: .95rem;
+    font-size: .86rem;
     color: var(--nz-text-2);
     margin-bottom: .7rem;
 }
@@ -788,9 +909,57 @@ div:has(textarea[aria-label="Rough work"]:focus) {
     outline: none !important;
     box-shadow: none !important;
 }
+/* No blue ring on the notepad at all — clicking into it should just feel
+   like writing on paper. Browsers treat a click into a textarea as
+   :focus-visible, so the global keyboard ring above showed up on every click.
+   The only focus cue is the border brightening slightly. */
+.st-key-roughwork_box textarea,
+.st-key-roughwork_box textarea:focus,
 .st-key-roughwork_box textarea:focus-visible {
-    outline: 2px solid var(--nz-accent) !important;
-    outline-offset: 2px !important;
+    outline: none !important;
+    box-shadow: none !important;
+}
+.st-key-roughwork_box textarea:focus {
+    border-color: var(--nz-border-hi) !important;
+}
+/* BaseWeb wraps the textarea in its own bordered box (square-ish corners,
+   theme-blue on focus) — that's the blue peeking out at the corners.
+   The textarea draws the only border, so the wrapper gets none. */
+.st-key-roughwork_box [data-baseweb="textarea"],
+.st-key-roughwork_box [data-baseweb="textarea"]:focus-within,
+.st-key-roughwork_box [data-baseweb="base-input"] {
+    border: none !important;
+    background: transparent !important;
+    border-radius: var(--r-lg) !important;
+    outline: none !important;
+    box-shadow: none !important;
+}
+
+/* ── Files tab ─────────────────────────────────────────── */
+.st-key-files_upload_box [data-testid="stFileUploaderDropzone"] {
+    background: var(--nz-surface);
+    border: 1px dashed var(--nz-border-hi);
+    border-radius: var(--r-lg);
+}
+[class*="st-key-nz_file_"] {
+    background: var(--nz-surface);
+    border: 1px solid var(--nz-border);
+    border-radius: var(--r-md);
+    padding: .35rem .5rem .35rem 1rem;
+    margin-bottom: -.4rem;
+    transition: border-color var(--dur) var(--ease);
+}
+[class*="st-key-nz_file_"]:hover { border-color: var(--nz-border-hi); }
+.nz-file-name {
+    display: flex; align-items: center; gap: .6rem;
+    font-weight: 500; font-size: .92rem; color: var(--nz-text);
+    overflow: hidden; white-space: nowrap;
+}
+.nz-file-name > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
+[data-testid="stMarkdownContainer"]:has(> .nz-file-name) { margin-bottom: 0 !important; }
+.nz-file-size { color: var(--nz-text-2); font-size: .78rem; font-weight: 400; flex: none; }
+[class*="st-key-nz_file_"] [data-testid="stDownloadButton"] button {
+    border-radius: var(--r-pill); min-height: 34px; font-size: .82rem;
 }
 
 hr { border-color: var(--nz-border) !important; }
@@ -1068,6 +1237,128 @@ def view_kanban():
         render_rough_work_column()
 
 
+FILE_ICONS = {
+    ".pdf": "📕", ".doc": "📘", ".docx": "📘", ".odt": "📘", ".txt": "📄", ".md": "📄",
+    ".xls": "📗", ".xlsx": "📗", ".csv": "📗", ".ppt": "📙", ".pptx": "📙",
+    ".png": "🖼️", ".jpg": "🖼️", ".jpeg": "🖼️", ".gif": "🖼️", ".svg": "🖼️",
+    ".zip": "🗜️", ".rar": "🗜️", ".7z": "🗜️",
+    ".py": "🧩", ".m": "🧩", ".step": "📐", ".stp": "📐", ".stl": "📐",
+}
+
+
+def _human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n} B"
+
+
+def view_files():
+    """Upload files from this computer; download them from any other."""
+    list_key = _sk("files_list")
+    up_key = _sk("files_uploader_n")
+    st.session_state.setdefault(up_key, 0)
+
+    if list_key not in st.session_state or st.session_state.get("files_stale"):
+        try:
+            st.session_state[list_key] = list_files()
+            st.session_state.files_error = None
+        except Exception as exc:
+            st.session_state[list_key] = []
+            st.session_state.files_error = f"Couldn't load files — {exc}"
+        st.session_state.files_stale = False
+    files = st.session_state[list_key]
+
+    head_l, head_r = st.columns([5, 1], vertical_alignment="center")
+    head_l.markdown(
+        f'<div class="nz-sub" style="margin:0;">Files on <b>{profile()}\'s board</b> — '
+        f'upload here, download from any computer that opens Notizen. '
+        f'Max {FILE_MAX_MB} MB per file.</div>',
+        unsafe_allow_html=True,
+    )
+    if head_r.button("↻ Refresh", key="files_refresh", use_container_width=True,
+                     help="Show files uploaded from another computer"):
+        st.session_state.files_stale = True
+        st.rerun()
+
+    if st.session_state.get("files_error"):
+        st.error(st.session_state.files_error)
+
+    with st.container(key="files_upload_box"):
+        picked = st.file_uploader(
+            "Upload files", accept_multiple_files=True,
+            key=f"files_uploader_{profile()}_{st.session_state[up_key]}",
+            label_visibility="collapsed",
+            max_upload_size=FILE_MAX_MB,
+        ) or []
+        too_big = [f for f in picked if f.size > FILE_MAX_MB * 1024 * 1024]
+        for f in too_big:
+            st.warning(f"**{f.name}** is {_human_size(f.size)} — over the "
+                       f"{FILE_MAX_MB} MB limit, it won't be uploaded.")
+        ok = [f for f in picked if f not in too_big]
+        if ok and st.button(f"⬆ Upload {len(ok)} file{'s' if len(ok) > 1 else ''}",
+                            type="primary", key="files_upload_btn"):
+            taken = {f["name"] for f in files}
+            done, failed = [], []
+            with st.spinner("Uploading…"):
+                for f in ok:
+                    try:
+                        taken.add(upload_file(f.name, f.getvalue(), taken))
+                        done.append(f.name)
+                    except Exception as exc:
+                        failed.append(f"{f.name}: {exc}")
+            if done:
+                st.toast(f"📁 Uploaded {len(done)} file{'s' if len(done) > 1 else ''}")
+            for msg in failed:
+                st.error(f"Upload failed — {msg}")
+            if not failed:
+                st.session_state[up_key] += 1      # clears the picker
+                st.session_state.files_stale = True
+                time.sleep(.4)
+                st.rerun()
+            st.session_state.files_stale = True
+
+    if not files:
+        st.markdown('<p style="color:var(--nz-text-2);margin-top:1rem;">'
+                    'No files yet. Drop some above. 📂</p>', unsafe_allow_html=True)
+        return
+
+    st.markdown(f'<div class="nz-col-head" style="color:var(--nz-text-2);'
+                f'background:rgba(255,255,255,.06);margin-top:1rem;">📁 Files'
+                f'<span class="nz-col-count">{len(files)}</span></div>',
+                unsafe_allow_html=True)
+    for i, f in enumerate(files):
+        ext = Path(f["name"]).suffix.lower()
+        with st.container(key=f"nz_file_{i}"):
+            c_name, c_dl, c_del = st.columns([8, 1.3, .7], vertical_alignment="center")
+            c_name.markdown(
+                f'<div class="nz-file-name"><span class="nz-emoji">'
+                f'{FILE_ICONS.get(ext, "📎")}</span><span>{f["name"]}</span>'
+                f'<span class="nz-file-size">{_human_size(f["size"])}</span></div>',
+                unsafe_allow_html=True,
+            )
+            c_dl.download_button(
+                "⬇ Download",
+                data=lambda f=f: download_file(f),       # fetched only on click
+                file_name=f["name"],
+                mime=mimetypes.guess_type(f["name"])[0] or "application/octet-stream",
+                key=f"files_dl_{f['path']}",
+                on_click="ignore",
+                use_container_width=True,
+            )
+            with c_del.popover("🗑", help="Delete", use_container_width=True):
+                st.markdown(f"Delete **{f['name']}** for everyone?")
+                if st.button("Delete", type="primary", key=f"files_rm_{f['path']}"):
+                    try:
+                        delete_file(f)
+                        st.toast(f"🗑 Deleted {f['name']}")
+                        st.session_state.files_stale = True
+                    except Exception as exc:
+                        st.error(f"Delete failed — {exc}")
+                    st.rerun()
+
+
 def view_checklist():
     tasks = [t for t in get_tasks() if t.get("checklist")]
     if not tasks:
@@ -1158,7 +1449,7 @@ def main():
     with nav_col:
         view = st.radio(
             "Navigation",
-            ["⭐ All Tasks", "🧭 By Status", "✅ Checklist"],
+            ["⭐ All Tasks", "🧭 By Status", "✅ Checklist", "📁 Files"],
             index=1,
             horizontal=True,
             label_visibility="collapsed",
@@ -1173,6 +1464,8 @@ def main():
         view_all_tasks()
     elif view == "🧭 By Status":
         view_kanban()
+    elif view == "📁 Files":
+        view_files()
     else:
         view_checklist()
 

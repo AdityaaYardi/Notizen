@@ -11,6 +11,7 @@ A minimalistic, Notion-style Kanban task board built with **Streamlit**. Dark mo
 - Checklists inside tasks with progress bars (tasks auto-finish when all items are done)
 - **Rough Work column**: a free-text notepad next to the board for jotting anything down — not tied to a task, autosaves as you type
 - Filter by status, priority, tag, and search text
+- **📁 Files tab**: upload PDFs, docs, anything (max 25 MB each) and download them from any computer that opens the app. Stored per board in the GitHub repo under `files/K/` and `files/F/` on the `data` branch (or a local `files/` folder without GitHub sync). Every upload is a commit, and deleted files stay in git history, so the repo only grows.
 - Tasks (and Rough Work notes) persist in local files, or **sync to your GitHub repo** so notes survive restarts and are shared across devices (see below)
 - Optional custom logo: drop a `logo.png` in the project root (or `assets/`)
 
