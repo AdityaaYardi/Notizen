@@ -925,6 +925,8 @@ div:has(textarea[aria-label="Rough work"]:focus) {
 /* BaseWeb wraps the textarea in its own bordered box (square-ish corners,
    theme-blue on focus) — that's the blue peeking out at the corners.
    The textarea draws the only border, so the wrapper gets none. */
+.st-key-roughwork_box [data-testid="stTextAreaRootElement"],
+.st-key-roughwork_box [data-testid="stTextAreaRootElement"]:focus-within,
 .st-key-roughwork_box [data-baseweb="textarea"],
 .st-key-roughwork_box [data-baseweb="textarea"]:focus-within,
 .st-key-roughwork_box [data-baseweb="base-input"] {
